@@ -9,7 +9,11 @@
 
 FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
 
-@implementation VideoController
+@implementation VideoController {
+  // Frames skipped because the encoder was still busy (logged on stop).
+  NSInteger _droppedVideoFrames;
+  NSInteger _writtenVideoFrames;
+}
 
 - (instancetype)init {
   self = [super init];
@@ -38,6 +42,8 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
   videoWriterCallback();
   
   _isRecording = YES;
+  _droppedVideoFrames = 0;
+  _writtenVideoFrames = 0;
   _videoTimeOffset = CMTimeMake(0, 1);
   _audioTimeOffset = CMTimeMake(0, 1);
   _videoIsDisconnected = NO;
@@ -58,6 +64,8 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
   
   if (_isRecording) {
     _isRecording = NO;
+    NSLog(@"[camerawesome] video frames written: %ld, dropped (encoder busy): %ld",
+          (long)_writtenVideoFrames, (long)_droppedVideoFrames);
     if (_videoWriter.status != AVAssetWriterStatusUnknown) {
       [_videoWriter finishWritingWithCompletionHandler:^{
         if (self->_videoWriter.status == AVAssetWriterStatusCompleted) {
@@ -281,7 +289,14 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
     
     CVPixelBufferRef nextBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     CMTime nextSampleTime = CMTimeSubtract(_lastVideoSampleTime, _videoTimeOffset);
-    [_videoAdaptor appendPixelBuffer:nextBuffer withPresentationTime:nextSampleTime];
+    // Appending while the encoder is busy raises an uncaught exception
+    // (seen at 4K 60 fps): skip the frame instead, like the audio path.
+    if (_videoWriterInput.readyForMoreMediaData) {
+      [_videoAdaptor appendPixelBuffer:nextBuffer withPresentationTime:nextSampleTime];
+      _writtenVideoFrames++;
+    } else {
+      _droppedVideoFrames++;
+    }
   } else {
     CMTime dur = CMSampleBufferGetDuration(sampleBuffer);
     
