@@ -305,7 +305,9 @@ data class AndroidVideoOptions (
    * desired.
    */
   val bitrate: Long? = null,
-  val fallbackStrategy: QualityFallbackStrategy? = null
+  val fallbackStrategy: QualityFallbackStrategy? = null,
+  /** Target recording frame rate (e.g. 60), best effort. Null = default (30). */
+  val fps: Long? = null
 
 ) {
   companion object {
@@ -315,13 +317,15 @@ data class AndroidVideoOptions (
       val fallbackStrategy: QualityFallbackStrategy? = (list[1] as Int?)?.let {
         QualityFallbackStrategy.ofRaw(it)
       }
-      return AndroidVideoOptions(bitrate, fallbackStrategy)
+      val fps = list.getOrNull(2).let { if (it is Int) it.toLong() else it as Long? }
+      return AndroidVideoOptions(bitrate, fallbackStrategy, fps)
     }
   }
   fun toList(): List<Any?> {
     return listOf<Any?>(
       bitrate,
       fallbackStrategy?.raw,
+      fps,
     )
   }
 }

@@ -110,7 +110,17 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
   if (codecType == AVVideoCodecTypeH264 || codecType == AVVideoCodecTypeHEVC) {
     CGFloat longSide = MAX(videoSize.width, videoSize.height);
     NSInteger bitrate = longSide >= 3840 ? 35000000 : (longSide >= 1920 ? 16000000 : 8000000);
-    videoSettings[AVVideoCompressionPropertiesKey] = @{AVVideoAverageBitRateKey : @(bitrate)};
+    int fps = options.fps.intValue;
+    if (fps > 30) {
+      // Twice the frames: 1.5x the bits keeps fast motion from going blocky.
+      bitrate = bitrate * 3 / 2;
+      videoSettings[AVVideoCompressionPropertiesKey] = @{
+        AVVideoAverageBitRateKey : @(bitrate),
+        AVVideoExpectedSourceFrameRateKey : @(fps),
+      };
+    } else {
+      videoSettings[AVVideoCompressionPropertiesKey] = @{AVVideoAverageBitRateKey : @(bitrate)};
+    }
   }
   
   _videoWriterInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
@@ -212,19 +222,24 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
 
 /// Adjust video preview & recording to specified FPS
 - (void)adjustCameraFPS:(NSNumber *)fps {
-  NSArray *frameRateRanges = _captureDevice.activeFormat.videoSupportedFrameRateRanges;
-  
-  if (frameRateRanges.count > 0) {
-    AVFrameRateRange *frameRateRange = frameRateRanges.firstObject;
-    NSError *error = nil;
-    
-    if ([_captureDevice lockForConfiguration:&error]) {
-      CMTime frameDuration = CMTimeMake(1, [fps intValue]);
-      if (CMTIME_COMPARE_INLINE(frameDuration, <=, frameRateRange.maxFrameDuration) && CMTIME_COMPARE_INLINE(frameDuration, >=, frameRateRange.minFrameDuration)) {
-        _captureDevice.activeVideoMinFrameDuration = frameDuration;
-      }
-      [_captureDevice unlockForConfiguration];
+  CMTime frameDuration = CMTimeMake(1, [fps intValue]);
+  BOOL supported = NO;
+  for (AVFrameRateRange *range in _captureDevice.activeFormat.videoSupportedFrameRateRanges) {
+    if (CMTIME_COMPARE_INLINE(frameDuration, <=, range.maxFrameDuration) && CMTIME_COMPARE_INLINE(frameDuration, >=, range.minFrameDuration)) {
+      supported = YES;
+      break;
     }
+  }
+  if (!supported) {
+    return;
+  }
+  NSError *error = nil;
+  if ([_captureDevice lockForConfiguration:&error]) {
+    // Min and max together: a 60 fps max frame duration left in place would
+    // make a later 30 fps min invalid (min must not exceed max).
+    _captureDevice.activeVideoMinFrameDuration = frameDuration;
+    _captureDevice.activeVideoMaxFrameDuration = frameDuration;
+    [_captureDevice unlockForConfiguration];
   }
 }
 

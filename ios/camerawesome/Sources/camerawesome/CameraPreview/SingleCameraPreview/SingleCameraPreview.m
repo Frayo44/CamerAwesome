@@ -252,10 +252,65 @@
       _currentPreset = _captureSession.sessionPreset;
   }
 
+  if (_captureMode == Video || _videoController.isRecording) {
+    [self applyVideoFrameRate];
+  }
+
   // Use the corrected method name
   _currentPreviewSize = [CameraQualities getSizeForPreset:_currentPreset];
 
   [_videoController setPreviewSize:_currentPreviewSize];
+}
+
+/// Session presets cap capture at 30 fps, so a higher videoOptions.fps needs a
+/// device format picked directly (same size as the preset's). Stays on the
+/// preset when no format fits. The session preset then reads InputPriority,
+/// so the next setCameraPreset re-applies the preset and comes back here.
+- (void)applyVideoFrameRate {
+  int32_t fps = _videoOptions.fps.intValue;
+  if (fps <= 30) {
+    return;
+  }
+  CMFormatDescriptionRef activeDesc = _captureDevice.activeFormat.formatDescription;
+  CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(activeDesc);
+  FourCharCode subType = CMFormatDescriptionGetMediaSubType(activeDesc);
+
+  AVCaptureDeviceFormat *best = nil;
+  int bestScore = -1;
+  for (AVCaptureDeviceFormat *format in _captureDevice.formats) {
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
+    if (dims.width != size.width || dims.height != size.height) {
+      continue;
+    }
+    BOOL fast = NO;
+    for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges) {
+      if (range.maxFrameRate >= fps) {
+        fast = YES;
+        break;
+      }
+    }
+    if (!fast) {
+      continue;
+    }
+    int score = (CMFormatDescriptionGetMediaSubType(format.formatDescription) == subType ? 2 : 0)
+      + (format.isVideoBinned ? 0 : 1);
+    if (score > bestScore) {
+      best = format;
+      bestScore = score;
+    }
+  }
+  if (best == nil) {
+    return;
+  }
+
+  NSError *error = nil;
+  if ([_captureDevice lockForConfiguration:&error]) {
+    _captureDevice.activeFormat = best;
+    CMTime frameDuration = CMTimeMake(1, fps);
+    _captureDevice.activeVideoMinFrameDuration = frameDuration;
+    _captureDevice.activeVideoMaxFrameDuration = frameDuration;
+    [_captureDevice unlockForConfiguration];
+  }
 }
 
 /// Get current video prewiew size

@@ -86,9 +86,14 @@ class AndroidVideoOptions {
 
   final QualityFallbackStrategy? fallbackStrategy;
 
+  /// Target recording frame rate (e.g. 60). Best effort: CameraX falls back
+  /// to what the device supports. Null keeps the default (30).
+  final int? fps;
+
   AndroidVideoOptions({
     required this.bitrate,
     required this.fallbackStrategy,
+    this.fps,
   });
 }
 

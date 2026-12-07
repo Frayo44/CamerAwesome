@@ -233,6 +233,7 @@ class AndroidVideoOptions {
   AndroidVideoOptions({
     this.bitrate,
     this.fallbackStrategy,
+    this.fps,
   });
 
   /// The bitrate of the video recording. Only set it if a custom bitrate is
@@ -241,10 +242,15 @@ class AndroidVideoOptions {
 
   QualityFallbackStrategy? fallbackStrategy;
 
+  /// Target recording frame rate (e.g. 60). Best effort: CameraX falls back
+  /// to what the device supports. Null keeps the default (30).
+  int? fps;
+
   Object encode() {
     return <Object?>[
       bitrate,
       fallbackStrategy?.index,
+      fps,
     ];
   }
 
@@ -255,6 +261,7 @@ class AndroidVideoOptions {
       fallbackStrategy: result[1] != null
           ? QualityFallbackStrategy.values[result[1]! as int]
           : null,
+      fps: result.length > 2 ? result[2] as int? : null,
     );
   }
 }

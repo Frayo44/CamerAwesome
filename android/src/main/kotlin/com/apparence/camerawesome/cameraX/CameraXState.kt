@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.hardware.camera2.CameraCharacteristics
 import android.util.Log
+import android.util.Range
 import android.util.Rational
 import android.util.Size
 import android.view.Surface
@@ -436,9 +437,14 @@ data class CameraXState(
             recorderBuilder.setTargetVideoEncodingBitRate(videoOptions.bitrate.toInt())
         }
         val recorder = recorderBuilder.build()
-        return VideoCapture.Builder<Recorder>(recorder)
+        val builder = VideoCapture.Builder<Recorder>(recorder)
             .setMirrorMode(if (mirrorFrontCamera) MirrorMode.MIRROR_MODE_ON_FRONT_ONLY else MirrorMode.MIRROR_MODE_OFF)
-            .build()
+        // A hint, not a requirement: CameraX picks the closest range the
+        // device and the bound use cases allow (often 30 on older phones).
+        videoOptions?.fps?.toInt()?.takeIf { it > 0 }?.let {
+            builder.setTargetFrameRate(Range(it, it))
+        }
+        return builder.build()
     }
 
     @SuppressLint("RestrictedApi")
