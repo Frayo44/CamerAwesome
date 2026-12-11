@@ -3,6 +3,7 @@ package com.apparence.camerawesome.cameraX
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.util.Log
 import android.util.Range
 import android.util.Rational
@@ -11,6 +12,7 @@ import android.view.Surface
 import androidx.camera.camera2.internal.compat.CameraCharacteristicsCompat
 import androidx.camera.camera2.internal.compat.quirk.CamcorderProfileResolutionQuirk
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.*
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -85,6 +87,35 @@ data class CameraXState(
         }
     }
 
+    /** What a forced frame rate really did; see [ForcedFpsCheck]. */
+    var onForcedFpsResult: ((position: PigeonSensorPosition, fps: Int, measured: Double, error: String?) -> Unit)? =
+        null
+    private var forcedFpsCheck: ForcedFpsCheck? = null
+
+    fun cancelForcedFpsCheck() {
+        forcedFpsCheck?.cancel()
+        forcedFpsCheck = null
+    }
+
+    private fun newForcedFpsCheck(fps: Int): ForcedFpsCheck {
+        val position = sensors.first().position
+        return ForcedFpsCheck { measured, error ->
+            Log.i(
+                CamerawesomePlugin.TAG,
+                "Forced $fps fps on $position: sensor runs at %.1f, error=$error".format(measured)
+            )
+            onForcedFpsResult?.invoke(position, fps, measured, error)
+        }.also { forcedFpsCheck = it }
+    }
+
+    /**
+     * A 60 fps camera would also double the analysis stream, for a remote
+     * preview that gains little from it. Skips every other frame; 25 ms sits
+     * between the 16.7 ms and 33.3 ms frame periods. 0 = no limit.
+     */
+    private val minAnalysisFrameGapNs: Long
+        get() = if (currentCaptureMode == CaptureModes.VIDEO && (videoOptions?.fps ?: 0) > 30) 25_000_000L else 0L
+
     /** Live while [useGpuPreviewTap] serves the analysis stream. */
     var previewTap: PreviewTapEffect? = null
         private set
@@ -105,7 +136,7 @@ data class CameraXState(
         // display, so the tap only rotates by how far the device is turned
         // from that (0 held upright, +-90 in landscape) - the same turn the
         // old ImageAnalysis frames followed via targetRotation.
-        val tap = PreviewTapEffect.create(imageAnalysisBuilder!!) {
+        val tap = PreviewTapEffect.create(imageAnalysisBuilder!!, minAnalysisFrameGapNs) {
             val info = previewCamera?.cameraInfo ?: return@create 0
             (info.getSensorRotationDegrees(tapTargetRotation) -
                 info.getSensorRotationDegrees(Surface.ROTATION_0) + 360) % 360
@@ -165,6 +196,7 @@ data class CameraXState(
 
     @SuppressLint("RestrictedApi", "UnsafeOptInUsageError")
     fun updateLifecycle(activity: Activity) {
+        cancelForcedFpsCheck()
         previews = mutableListOf()
         imageCaptures.clear()
         videoCaptures.clear()
@@ -269,6 +301,7 @@ data class CameraXState(
             // Handle single camera
             val cameraSelector =
                 if (sensors.first().position == PigeonSensorPosition.FRONT) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+            val forcedFps = unlistedFpsRange(cameraSelector)
             // Preview
             // With the GPU tap the preview no longer shares a capped stream:
             // keep it near 1080p instead of letting it run at full sensor
@@ -276,17 +309,20 @@ data class CameraXState(
             val tapPlanned = useGpuPreviewTap && gpuPreviewTapSupported(activity) && enableImageStream &&
                 imageAnalysisBuilder != null && currentCaptureMode == CaptureModes.VIDEO
             if (currentCaptureMode != CaptureModes.ANALYSIS_ONLY) {
-                previews!!.add(
-                    if (aspectRatio != null) {
-                        Preview.Builder()
-                            .setResolutionSelector(
-                                if (tapPlanned) tapPreviewSelector(aspectRatio!!) else resolutionSelector
-                            )
-                            .build()
-                    } else {
-                        Preview.Builder().build()
-                    }
-                )
+                val previewBuilder = Preview.Builder()
+                if (aspectRatio != null) {
+                    previewBuilder.setResolutionSelector(
+                        if (tapPlanned) tapPreviewSelector(aspectRatio!!) else resolutionSelector
+                    )
+                }
+                if (forcedFps != null) {
+                    Camera2Interop.Extender(previewBuilder)
+                        .setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, forcedFps
+                        )
+                        .setSessionCaptureCallback(newForcedFpsCheck(forcedFps.upper))
+                }
+                previews!!.add(previewBuilder.build())
 
                 previews!!.first().setSurfaceProvider(
                     surfaceProvider(executor(activity), sensors.first().deviceId ?: "0")
@@ -313,7 +349,7 @@ data class CameraXState(
                 useCaseGroupBuilder.addUseCase(imageCapture)
                 imageCaptures.add(imageCapture)
             } else if (currentCaptureMode == CaptureModes.VIDEO) {
-                val videoCapture = buildVideoCapture(videoOptions)
+                val videoCapture = buildVideoCapture(videoOptions, forcedFps)
                 useCaseGroupBuilder.addUseCase(videoCapture)
                 videoCaptures[sensors.first()] = videoCapture
             }
@@ -328,9 +364,10 @@ data class CameraXState(
                 bindWithPreviewTap(activity, cameraSelector, useCaseGroupBuilder)
             ) {
                 previewCamera!!.cameraControl.enableTorch(flashMode == FlashMode.ALWAYS)
+                forcedFpsCheck?.start(previewCamera!!)
                 return
             }
-            imageAnalysis = if (addAnalysisUseCase) imageAnalysisBuilder!!.build() else null
+            imageAnalysis = if (addAnalysisUseCase) imageAnalysisBuilder!!.build(minAnalysisFrameGapNs) else null
             // TODO Orientation might be wrong, to be verified
             useCaseGroupBuilder.setViewPort(ViewPort.Builder(rational, Surface.ROTATION_0).build())
             val baseGroup = useCaseGroupBuilder.build()
@@ -376,6 +413,7 @@ data class CameraXState(
                 )
             }
             previewCamera!!.cameraControl.enableTorch(flashMode == FlashMode.ALWAYS)
+            forcedFpsCheck?.start(previewCamera!!)
         }
     }
 
@@ -411,7 +449,25 @@ data class CameraXState(
             .build()
     }
 
-    private fun buildVideoCapture(videoOptions: AndroidVideoOptions?): VideoCapture<Recorder> {
+    /**
+     * The asked-for rate, when this lens does not list it. Many phones hide
+     * 60 fps from other apps (OnePlus 8, Galaxy S22 list 30 at most) and
+     * CameraX then quietly records 30, but the sensor runs at 60 when the
+     * capture request says so. Null when the lens lists the rate: CameraX's
+     * own setTargetFrameRate handles that.
+     */
+    private fun unlistedFpsRange(selector: CameraSelector): Range<Int>? {
+        if (currentCaptureMode != CaptureModes.VIDEO) return null
+        val fps = videoOptions?.fps?.toInt()?.takeIf { it > 30 } ?: return null
+        val info = selector.filter(cameraProvider.availableCameraInfos).firstOrNull() ?: return null
+        if (info.supportedFrameRateRanges.any { it.upper >= fps }) return null
+        return Range(fps, fps)
+    }
+
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun buildVideoCapture(
+        videoOptions: AndroidVideoOptions?, forcedFps: Range<Int>? = null
+    ): VideoCapture<Recorder> {
         val recorderBuilder = Recorder.Builder()
         // Aspect ratio is handled by the setViewPort on the UseCaseGroup
         if (videoRecordingQuality != null) {
@@ -441,8 +497,14 @@ data class CameraXState(
             .setMirrorMode(if (mirrorFrontCamera) MirrorMode.MIRROR_MODE_ON_FRONT_ONLY else MirrorMode.MIRROR_MODE_OFF)
         // A hint, not a requirement: CameraX picks the closest range the
         // device and the bound use cases allow (often 30 on older phones).
-        videoOptions?.fps?.toInt()?.takeIf { it > 0 }?.let {
-            builder.setTargetFrameRate(Range(it, it))
+        if (forcedFps != null) {
+            Camera2Interop.Extender(builder).setCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, forcedFps
+            )
+        } else {
+            videoOptions?.fps?.toInt()?.takeIf { it > 0 }?.let {
+                builder.setTargetFrameRate(Range(it, it))
+            }
         }
         return builder.build()
     }
@@ -546,6 +608,7 @@ data class CameraXState(
     }
 
     fun stop() {
+        cancelForcedFpsCheck()
         cameraProvider.unbindAll()
     }
 

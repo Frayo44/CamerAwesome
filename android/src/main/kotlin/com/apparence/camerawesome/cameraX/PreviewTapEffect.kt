@@ -45,8 +45,10 @@ class PreviewTapEffect private constructor(
     companion object {
         private const val TAG = "PreviewTap"
 
-        fun create(analysis: ImageAnalysisBuilder, sensorRotation: () -> Int): PreviewTapEffect {
-            val processor = PreviewTapProcessor(analysis, sensorRotation)
+        fun create(
+            analysis: ImageAnalysisBuilder, minFrameGapNs: Long, sensorRotation: () -> Int
+        ): PreviewTapEffect {
+            val processor = PreviewTapProcessor(analysis, minFrameGapNs, sensorRotation)
             return PreviewTapEffect(processor.glExecutor, processor)
         }
     }
@@ -55,6 +57,8 @@ class PreviewTapEffect private constructor(
 @SuppressLint("RestrictedApi")
 class PreviewTapProcessor(
     private val analysis: ImageAnalysisBuilder,
+    /** Frames closer than this to the last tapped one are only previewed. */
+    private val minFrameGapNs: Long,
     /** Degrees to rotate a sensor-oriented frame upright (follows device orientation). */
     private val sensorRotation: () -> Int,
 ) : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListener {
@@ -83,6 +87,7 @@ class PreviewTapProcessor(
     /** A frame is with Dart until it acks (receivedImageFromStream). */
     private val awaitingAck = AtomicBoolean(false)
     private var lastEmitMs = 0L
+    private var lastEmitFrameNs = 0L
     private var loggedGeometry = false
 
     init {
@@ -153,11 +158,12 @@ class PreviewTapProcessor(
         // recorded) and carries the GL flip CameraX's snapshot math expects.
         tapSource?.let {
             it.updateTransformMatrix(outputMatrix, textureMatrix)
-            maybeTap(outputMatrix, it.size)
+            maybeTap(outputMatrix, it.size, texture.timestamp)
         }
     }
 
-    private fun maybeTap(previewMatrix: FloatArray, previewSize: Size) {
+    private fun maybeTap(previewMatrix: FloatArray, previewSize: Size, frameNs: Long) {
+        if (frameNs - lastEmitFrameNs < minFrameGapNs) return
         val sink = analysis.previewStreamSink ?: return
         val maxFps = analysis.maxFps
         val now = System.currentTimeMillis()
@@ -167,6 +173,7 @@ class PreviewTapProcessor(
         if (awaitingAck.get() && now - lastEmitMs > ACK_TIMEOUT_MS) awaitingAck.set(false)
         if (!awaitingAck.compareAndSet(false, true)) return
         lastEmitMs = now
+        lastEmitFrameNs = frameNs
 
         val rotation = sensorRotation()
         // Exactly CameraX DefaultSurfaceProcessor's snapshot transform: rotate

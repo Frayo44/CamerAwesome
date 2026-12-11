@@ -61,6 +61,7 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
     private var textureRegistry: TextureRegistry? = null
     private var activity: Activity? = null
     private lateinit var imageStreamChannel: EventChannel
+    private lateinit var experimentalChannel: MethodChannel
     private lateinit var orientationStreamChannel: EventChannel
     private var orientationStreamListener: OrientationStreamListener? = null
     private val sensorOrientationListener: SensorOrientationListener = SensorOrientationListener()
@@ -146,6 +147,7 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
         val cameraProvider = getCameraProvider()
 
         val mode = CaptureModes.valueOf(captureMode)
+        if (::cameraState.isInitialized) cameraState.cancelForcedFpsCheck()
         cameraState = CameraXState(cameraProvider = cameraProvider,
             textureEntries = sensors.mapIndexed { index: Int, pigeonSensor: PigeonSensor ->
                 (pigeonSensor.deviceId
@@ -161,6 +163,16 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
             this.updateAspectRatio(aspectRatio)
             this.flashMode = FlashMode.valueOf(flashMode)
             this.enableAudioRecording = videoOptions?.enableAudio ?: true
+            this.onForcedFpsResult = { position, fps, measured, error ->
+                experimentalChannel.invokeMethod(
+                    "forcedFpsResult", mapOf(
+                        "position" to position.name.lowercase(),
+                        "fps" to fps,
+                        "measured" to measured,
+                        "error" to error,
+                    )
+                )
+            }
         }
         this.exifPreferences = exifPreferences
         orientationStreamListener =
@@ -811,8 +823,8 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
         )
         // Experimental switches, kept off the pigeon API so they stay easy
         // to drop. Takes effect on the next camera bind.
-        MethodChannel(binding.binaryMessenger, "camerawesome/experimental")
-            .setMethodCallHandler { call, result ->
+        experimentalChannel = MethodChannel(binding.binaryMessenger, "camerawesome/experimental")
+        experimentalChannel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "setGpuPreviewTap" -> {
                         CameraXState.useGpuPreviewTap = call.arguments as? Boolean ?: false

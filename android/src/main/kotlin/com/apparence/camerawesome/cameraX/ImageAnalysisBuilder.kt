@@ -62,8 +62,10 @@ class ImageAnalysisBuilder private constructor(
         }
     }
 
+    /** Frames closer than [minFrameGapNs] to the last emitted one are dropped. */
     @SuppressLint("RestrictedApi")
-    fun build(): ImageAnalysis {
+    fun build(minFrameGapNs: Long = 0L): ImageAnalysis {
+        var lastEmitFrameNs = 0L
         val outputImageFormat = if (format == OutputImageFormat.RGBA_8888) ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888 else ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888
         countDownLatch.reset()
         val imageAnalysis = ImageAnalysis.Builder()
@@ -73,6 +75,12 @@ class ImageAnalysisBuilder private constructor(
             if (previewStreamSink == null) {
                 return@setAnalyzer
             }
+            val frameNs = imageProxy.imageInfo.timestamp
+            if (frameNs - lastEmitFrameNs < minFrameGapNs) {
+                imageProxy.close()
+                return@setAnalyzer
+            }
+            lastEmitFrameNs = frameNs
             when (format) {
                 OutputImageFormat.JPEG -> {
                     val jpegImage = ImageUtil.yuvImageToJpegByteArray(
