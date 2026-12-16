@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.Range
 import android.util.Rational
@@ -11,8 +13,11 @@ import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.internal.compat.CameraCharacteristicsCompat
 import androidx.camera.camera2.internal.compat.quirk.CamcorderProfileResolutionQuirk
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import java.lang.ref.WeakReference
 import androidx.camera.core.*
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -85,27 +90,195 @@ data class CameraXState(
             am.getMemoryInfo(info)
             return info.totalMem >= 3L * 1024 * 1024 * 1024 * 9 / 10
         }
+
+        /** Matches Dart's VideoCapabilities._minUseful60Fps. */
+        private const val MIN_USEFUL_60_FPS = 45.0
+
+        /** Brief settle delay after a vendor tag triggers a camera HAL error. */
+        private const val STRATEGY_ERROR_RETRY_DELAY_MS = 300L
+
+        /**
+         * Winning forced-FPS strategy remembered per (lens, quality) for this
+         * process so photo<->video switches skip earlier failed ladder steps.
+         */
+        @JvmStatic
+        private val rememberedFpsStrategy =
+            mutableMapOf<Pair<PigeonSensorPosition, VideoRecordingQuality?>, ForcedFpsStrategy>()
     }
 
     /** What a forced frame rate really did; see [ForcedFpsCheck]. */
-    var onForcedFpsResult: ((position: PigeonSensorPosition, fps: Int, measured: Double, error: String?) -> Unit)? =
-        null
+    var onForcedFpsResult: ((
+        position: PigeonSensorPosition,
+        quality: String,
+        fps: Int,
+        measured: Double,
+        strategy: String,
+        error: String?,
+    ) -> Unit)? = null
     private var forcedFpsCheck: ForcedFpsCheck? = null
+    private var forcedFpsLadder: List<ForcedFpsStrategy> = emptyList()
+    private var forcedFpsIndex: Int = 0
+    private var forcedFpsKey: Pair<PigeonSensorPosition, VideoRecordingQuality?>? = null
+    private var pendingFpsRetry: Runnable? = null
+    private var appliedCamera2FpsControl: Camera? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    fun cancelForcedFpsCheck() {
-        forcedFpsCheck?.cancel()
-        forcedFpsCheck = null
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun clearCamera2FpsControl() {
+        val cam = appliedCamera2FpsControl ?: return
+        appliedCamera2FpsControl = null
+        try {
+            Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions()
+        } catch (_: Exception) {
+        }
     }
 
-    private fun newForcedFpsCheck(fps: Int): ForcedFpsCheck {
+    private fun resetForcedFpsLadder() {
+        forcedFpsLadder = emptyList()
+        forcedFpsIndex = 0
+        forcedFpsKey = null
+    }
+
+    private fun currentForcedFpsStrategy(
+        position: PigeonSensorPosition,
+        quality: VideoRecordingQuality?,
+    ): ForcedFpsStrategy {
+        val key = position to quality
+        if (forcedFpsKey != key || forcedFpsLadder.isEmpty()) {
+            val base = ForcedFpsStrategy.ladderForDevice()
+            val remembered = rememberedFpsStrategy[key]
+            forcedFpsLadder = if (remembered != null && remembered in base) {
+                listOf(remembered) + base.filter { it != remembered }
+            } else {
+                base
+            }
+            forcedFpsIndex = 0
+            forcedFpsKey = key
+        }
+        return forcedFpsLadder[forcedFpsIndex]
+    }
+
+    fun cancelForcedFpsCheck() {
+        pendingFpsRetry?.let { mainHandler.removeCallbacks(it) }
+        pendingFpsRetry = null
+        forcedFpsCheck?.cancel()
+        forcedFpsCheck = null
+        clearCamera2FpsControl()
+    }
+
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun newForcedFpsCheck(
+        activity: Activity,
+        fpsRange: Range<Int>,
+        strategy: ForcedFpsStrategy,
+    ): ForcedFpsCheck {
         val position = sensors.first().position
-        return ForcedFpsCheck { measured, error ->
+        val quality = videoRecordingQuality
+        val qualityName = quality?.name?.lowercase() ?: ""
+        val key = position to quality
+        val activityRef = WeakReference(activity)
+        val needsNudge = strategy == ForcedFpsStrategy.PLAIN_RISE
+        var checkRef: ForcedFpsCheck? = null
+        val onFirstFrameCallback: (() -> Unit)? = if (needsNudge) {
+            {
+                val cam = previewCamera
+                val check = checkRef
+                val act = activityRef.get()
+                if (cam != null && check != null && forcedFpsCheck === check && act != null) {
+                    try {
+                        appliedCamera2FpsControl = cam
+                        Camera2CameraControl.from(cam.cameraControl)
+                            .setCaptureRequestOptions(
+                                CaptureRequestOptions.Builder()
+                                    .setCaptureRequestOption(
+                                        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                                        fpsRange,
+                                    )
+                                    .build()
+                            )
+                            .addListener(
+                                { check.markNudgeApplied() },
+                                ContextCompat.getMainExecutor(act),
+                            )
+                    } catch (e: Exception) {
+                        Log.w(CamerawesomePlugin.TAG, "Dynamic ${fpsRange.upper}fps nudge failed: $e")
+                        check.markNudgeApplied()
+                    }
+                } else {
+                    check?.markNudgeApplied()
+                }
+            }
+        } else {
+            null
+        }
+        return ForcedFpsCheck(
+            waitForNudge = needsNudge,
+            onFirstFrame = onFirstFrameCallback,
+        ) { measured, error ->
             Log.i(
                 CamerawesomePlugin.TAG,
-                "Forced $fps fps on $position: sensor runs at %.1f, error=$error".format(measured)
+                "Forced ${fpsRange.upper} fps (${strategy.wireName}) on $position/$qualityName: " +
+                    "sensor runs at %.1f, error=$error".format(measured)
             )
-            onForcedFpsResult?.invoke(position, fps, measured, error)
-        }.also { forcedFpsCheck = it }
+            if (measured >= MIN_USEFUL_60_FPS) {
+                rememberedFpsStrategy[key] = strategy
+                onForcedFpsResult?.invoke(
+                    position, qualityName, fpsRange.upper, measured, strategy.wireName, error
+                )
+                return@ForcedFpsCheck
+            }
+
+            if (rememberedFpsStrategy[key] == strategy) {
+                rememberedFpsStrategy.remove(key)
+            }
+            val hasNext = forcedFpsKey == key && forcedFpsIndex + 1 < forcedFpsLadder.size
+            if (hasNext) {
+                val recordingActive = recordings?.isNotEmpty() == true
+                if (recordingActive) {
+                    forcedFpsIndex++
+                    Log.i(
+                        CamerawesomePlugin.TAG,
+                        "Forced ${fpsRange.upper} fps (${strategy.wireName}) fell short during " +
+                            "active recording; deferring next strategy"
+                    )
+                    return@ForcedFpsCheck
+                }
+                val act = activityRef.get()
+                if (act != null && !act.isFinishing && !act.isDestroyed &&
+                    currentCaptureMode == CaptureModes.VIDEO
+                ) {
+                    forcedFpsIndex++
+                    val next = forcedFpsLadder[forcedFpsIndex]
+                    Log.i(
+                        CamerawesomePlugin.TAG,
+                        "Forced ${fpsRange.upper} fps (${strategy.wireName}) fell short; " +
+                            "retrying with ${next.wireName}"
+                    )
+                    val retry = Runnable {
+                        pendingFpsRetry = null
+                        val liveAct = activityRef.get() ?: return@Runnable
+                        if (liveAct.isFinishing || liveAct.isDestroyed) return@Runnable
+                        if (currentCaptureMode != CaptureModes.VIDEO || forcedFpsKey != key) return@Runnable
+                        if (recordings?.isNotEmpty() == true) return@Runnable
+                        updateLifecycle(liveAct)
+                    }
+                    pendingFpsRetry = retry
+                    if (error != null) {
+                        mainHandler.postDelayed(retry, STRATEGY_ERROR_RETRY_DELAY_MS)
+                    } else {
+                        mainHandler.post(retry)
+                    }
+                }
+                return@ForcedFpsCheck
+            }
+
+            onForcedFpsResult?.invoke(
+                position, qualityName, fpsRange.upper, measured, strategy.wireName, error
+            )
+        }.also {
+            checkRef = it
+            forcedFpsCheck = it
+        }
     }
 
     /**
@@ -302,25 +475,41 @@ data class CameraXState(
             val cameraSelector =
                 if (sensors.first().position == PigeonSensorPosition.FRONT) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
             val forcedFps = unlistedFpsRange(cameraSelector)
+            val forcedStrategy = if (forcedFps != null) {
+                currentForcedFpsStrategy(sensors.first().position, videoRecordingQuality)
+            } else {
+                resetForcedFpsLadder()
+                null
+            }
+            // setupCamera() binds once before setupImageAnalysisStream() supplies
+            // imageAnalysisBuilder. Skip ForcedFpsCheck on that short-lived bind so
+            // a transient stream error never blacklists 60 fps prematurely.
+            val awaitingAnalysisSetup = enableImageStream && imageAnalysisBuilder == null
             // Preview
             // With the GPU tap the preview no longer shares a capped stream:
             // keep it near 1080p instead of letting it run at full sensor
             // size (pointless GPU load; the recording is a separate stream).
+            // Also cap preview near 1080p whenever a high frame rate is forced.
             val tapPlanned = useGpuPreviewTap && gpuPreviewTapSupported(activity) && enableImageStream &&
                 imageAnalysisBuilder != null && currentCaptureMode == CaptureModes.VIDEO
+            val capPreviewForVideo = tapPlanned || (forcedFps != null)
             if (currentCaptureMode != CaptureModes.ANALYSIS_ONLY) {
                 val previewBuilder = Preview.Builder()
                 if (aspectRatio != null) {
                     previewBuilder.setResolutionSelector(
-                        if (tapPlanned) tapPreviewSelector(aspectRatio!!) else resolutionSelector
+                        if (capPreviewForVideo) tapPreviewSelector(aspectRatio!!) else resolutionSelector
                     )
+                } else if (forcedFps != null) {
+                    previewBuilder.setResolutionSelector(tapPreviewSelector(AspectRatio.RATIO_16_9))
                 }
-                if (forcedFps != null) {
-                    Camera2Interop.Extender(previewBuilder)
-                        .setCaptureRequestOption(
-                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, forcedFps
+                if (forcedFps != null && forcedStrategy != null) {
+                    val previewExtender = Camera2Interop.Extender(previewBuilder)
+                    forcedStrategy.applyTo(previewExtender, forcedFps)
+                    if (!awaitingAnalysisSetup) {
+                        previewExtender.setSessionCaptureCallback(
+                            newForcedFpsCheck(activity, forcedFps, forcedStrategy)
                         )
-                        .setSessionCaptureCallback(newForcedFpsCheck(forcedFps.upper))
+                    }
                 }
                 previews!!.add(previewBuilder.build())
 
@@ -349,7 +538,7 @@ data class CameraXState(
                 useCaseGroupBuilder.addUseCase(imageCapture)
                 imageCaptures.add(imageCapture)
             } else if (currentCaptureMode == CaptureModes.VIDEO) {
-                val videoCapture = buildVideoCapture(videoOptions, forcedFps)
+                val videoCapture = buildVideoCapture(videoOptions, forcedFps, forcedStrategy)
                 useCaseGroupBuilder.addUseCase(videoCapture)
                 videoCaptures[sensors.first()] = videoCapture
             }
@@ -466,7 +655,9 @@ data class CameraXState(
 
     @SuppressLint("UnsafeOptInUsageError")
     private fun buildVideoCapture(
-        videoOptions: AndroidVideoOptions?, forcedFps: Range<Int>? = null
+        videoOptions: AndroidVideoOptions?,
+        forcedFps: Range<Int>? = null,
+        forcedStrategy: ForcedFpsStrategy? = null,
     ): VideoCapture<Recorder> {
         val recorderBuilder = Recorder.Builder()
         // Aspect ratio is handled by the setViewPort on the UseCaseGroup
@@ -497,10 +688,8 @@ data class CameraXState(
             .setMirrorMode(if (mirrorFrontCamera) MirrorMode.MIRROR_MODE_ON_FRONT_ONLY else MirrorMode.MIRROR_MODE_OFF)
         // A hint, not a requirement: CameraX picks the closest range the
         // device and the bound use cases allow (often 30 on older phones).
-        if (forcedFps != null) {
-            Camera2Interop.Extender(builder).setCaptureRequestOption(
-                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, forcedFps
-            )
+        if (forcedFps != null && forcedStrategy != null) {
+            forcedStrategy.applyTo(Camera2Interop.Extender(builder), forcedFps)
         } else {
             videoOptions?.fps?.toInt()?.takeIf { it > 0 }?.let {
                 builder.setTargetFrameRate(Range(it, it))

@@ -163,12 +163,14 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
             this.updateAspectRatio(aspectRatio)
             this.flashMode = FlashMode.valueOf(flashMode)
             this.enableAudioRecording = videoOptions?.enableAudio ?: true
-            this.onForcedFpsResult = { position, fps, measured, error ->
+            this.onForcedFpsResult = { position, quality, fps, measured, strategy, error ->
                 experimentalChannel.invokeMethod(
                     "forcedFpsResult", mapOf(
                         "position" to position.name.lowercase(),
+                        "quality" to quality,
                         "fps" to fps,
                         "measured" to measured,
+                        "strategy" to strategy,
                         "error" to error,
                     )
                 )
