@@ -17,6 +17,9 @@ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -56,6 +59,10 @@ enum class CaptureModes {
 }
 
 class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
+    private companion object {
+        const val STOP_TIMEOUT_MS = 60_000L
+    }
+
     private lateinit var physicalButtonHandler: PhysicalButtonsHandler
     private var binding: FlutterPluginBinding? = null
     private var textureRegistry: TextureRegistry? = null
@@ -73,6 +80,15 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
     private var cancellationTokenSource = CancellationTokenSource()
     private var lastRecordedVideos: List<BehaviorSubject<Boolean>>? = null
     private var lastRecordedVideoSubscriptions: MutableList<Disposable>? = null
+
+    /** True once the app asked the current recording to stop. */
+    private var stopRequested = false
+
+    /**
+     * Largest file the recording's storage can hold (FAT32 cards stop at
+     * 4 GB), or null for no limit. A longer video continues in a new file.
+     */
+    private var maxRecordingFileBytes: Long? = null
     private var colorMatrix: List<Double>? = null
 
     private val noneFilter: List<Double> = listOf(
@@ -462,7 +478,6 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
         if (paths.size != cameraState.videoCaptures.size) {
             throw Exception("paths and imageCaptures must have the same length")
         }
-
         val requests = sensors.mapIndexed { index, pigeonSensor ->
             pigeonSensor to paths[index]
         }.toMap()
@@ -485,6 +500,14 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
                 }
             }
 
+            // CameraX crashes the app on a second start. Checked here and not
+            // on entry: from here on nothing suspends, so two starts that
+            // arrive together can't both pass.
+            if (cameraState.recordings?.any { !it.isClosed } == true) {
+                Log.w(CamerawesomePlugin.TAG, "Already recording, ignoring the second start")
+                callback(Result.success(Unit))
+                return@launch
+            }
 
             lastRecordedVideoSubscriptions?.forEach { it.dispose() }
             lastRecordedVideos = buildList {
@@ -494,65 +517,120 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
             }
             cameraState.recordings = mutableListOf()
             lastRecordedVideoSubscriptions = mutableListOf()
+            stopRequested = false
             for ((index, videoCapture) in cameraState.videoCaptures.values.withIndex()) {
-                val recordingListener = Consumer<VideoRecordEvent> { event ->
-                    when (event) {
-                        is VideoRecordEvent.Start -> {
-                            Log.d(CamerawesomePlugin.TAG, "Capture Started")
-                        }
-
-                        is VideoRecordEvent.Finalize -> {
-                            if (!event.hasError()) {
-                                Log.d(
-                                    CamerawesomePlugin.TAG,
-                                    "Video capture succeeded: ${event.outputResults.outputUri}"
-                                )
-                                lastRecordedVideos!![index].onNext(true)
-                            } else {
-                                // update app state when the capture failed.
-                                cameraState.apply {
-                                    recordings?.get(index)?.close()
-                                    if (recordings?.all {
-                                            it.isClosed
-                                        } == true) {
-                                        recordings = null
-                                    }
-                                }
-                                Log.e(
-                                    CamerawesomePlugin.TAG,
-                                    "Video capture ends with error: ${event.error}"
-                                )
-                                lastRecordedVideos!![index].onNext(false)
-                            }
-                        }
-                    }
-                }
                 videoCapture.targetRotation = orientationStreamListener!!.surfaceOrientation
-                cameraState.recordings!!.add(videoCapture.output.prepareRecording(
-                    activity!!, FileOutputOptions.Builder(File(paths[index]!!)).build()
-                ).apply { if (cameraState.enableAudioRecording && !ignoreAudio) withAudioEnabled() }
-                    .start(cameraState.executor(activity!!), recordingListener))
+                cameraState.recordings!!.add(
+                    startRecording(
+                        index,
+                        videoCapture,
+                        File(paths[index]!!),
+                        withAudio = cameraState.enableAudioRecording && !ignoreAudio,
+                    )
+                )
             }
             callback(Result.success(Unit))
         }
     }
 
-    override fun stopRecordingVideo(callback: (Result<Boolean>) -> Unit) {
-        var submitted = false
-        for (index in 0 until cameraState.recordings!!.size) {
-            val countDownTimer = object : CountDownTimer(5000, 5000) {
-                override fun onTick(interval: Long) {}
-                override fun onFinish() {
-                    if (!submitted) {
-                        submitted = true
-                        callback(Result.success(false))
+    @SuppressLint("MissingPermission")
+    private fun startRecording(
+        index: Int, videoCapture: VideoCapture<Recorder>, file: File, withAudio: Boolean
+    ): Recording {
+        val options = FileOutputOptions.Builder(file)
+        maxRecordingFileBytes?.let { options.setFileSizeLimit(it) }
+        val listener = Consumer<VideoRecordEvent> { event ->
+            when (event) {
+                is VideoRecordEvent.Start -> Log.d(CamerawesomePlugin.TAG, "Capture Started")
+                is VideoRecordEvent.Finalize ->
+                    if (event.error == VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED && !stopRequested) {
+                        val next = File(file.parentFile, "${System.currentTimeMillis()}.${file.extension}")
+                        Log.i(CamerawesomePlugin.TAG, "File size limit reached, continuing in ${next.name}")
+                        try {
+                            cameraState.recordings!![index] =
+                                startRecording(index, videoCapture, next, withAudio)
+                        } catch (e: Exception) {
+                            Log.e(CamerawesomePlugin.TAG, "Could not continue the recording", e)
+                            onRecordingFinalized(index, event)
+                        }
+                    } else {
+                        onRecordingFinalized(index, event)
                     }
+            }
+        }
+        return videoCapture.output.prepareRecording(activity!!, options.build())
+            .apply { if (withAudio) withAudioEnabled() }
+            .start(cameraState.executor(activity!!), listener)
+    }
+
+    private fun onRecordingFinalized(index: Int, event: VideoRecordEvent.Finalize) {
+        // Cut off before its first frame, a recording leaves no file at all.
+        val hasFile = File(event.outputResults.outputUri.path.orEmpty()).length() > 0
+        // These end the recording early but still leave a complete file.
+        val saved = hasFile && when (event.error) {
+            VideoRecordEvent.Finalize.ERROR_NONE,
+            VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED,
+            VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE,
+            VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED,
+            VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE -> true
+            else -> false
+        }
+        cameraState.recordings?.getOrNull(index)?.close()
+        if (event.hasError()) {
+            Log.e(
+                CamerawesomePlugin.TAG,
+                "Video capture ends with error: ${event.error}", event.cause
+            )
+            if (cameraState.recordings?.all { it.isClosed } == true) cameraState.recordings = null
+        } else {
+            Log.d(
+                CamerawesomePlugin.TAG,
+                "Video capture succeeded: ${event.outputResults.outputUri}"
+            )
+        }
+        lastRecordedVideos!![index].onNext(saved)
+        if (!stopRequested) {
+            // Nobody asked for this: storage ran out, the card was pulled...
+            // Tell the app, or it keeps showing a running recording.
+            experimentalChannel.invokeMethod(
+                "recordingEnded", mapOf(
+                    "saved" to saved,
+                    "reason" to when (event.error) {
+                        VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> "storage_full"
+                        VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE -> "camera_closed"
+                        VideoRecordEvent.Finalize.ERROR_NONE -> "stopped"
+                        else -> "error_${event.error}"
+                    },
+                )
+            )
+        }
+    }
+
+    override fun stopRecordingVideo(callback: (Result<Boolean>) -> Unit) {
+        stopRequested = true
+        val results = lastRecordedVideos
+        if (results.isNullOrEmpty()) {
+            callback(Result.success(false))
+            return
+        }
+        var submitted = false
+        // A long video on a slow card needs time to finish its file. Giving
+        // up early makes the app copy a file that isn't complete yet.
+        val countDownTimer = object : CountDownTimer(STOP_TIMEOUT_MS, STOP_TIMEOUT_MS) {
+            override fun onTick(interval: Long) {}
+            override fun onFinish() {
+                if (!submitted) {
+                    submitted = true
+                    Log.e(CamerawesomePlugin.TAG, "The video did not finish in time")
+                    callback(Result.success(false))
                 }
             }
-            countDownTimer.start()
-
-            cameraState.recordings!![index].stop()
-            lastRecordedVideoSubscriptions!!.add(lastRecordedVideos!![index].subscribe({ it ->
+        }
+        countDownTimer.start()
+        cameraState.recordings?.forEach { it.stop() }
+        // Answers at once when the recording had already ended by itself.
+        for (result in results) {
+            lastRecordedVideoSubscriptions!!.add(result.subscribe({
                 countDownTimer.cancel()
                 if (!submitted) {
                     submitted = true
@@ -830,6 +908,10 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
                 when (call.method) {
                     "setGpuPreviewTap" -> {
                         CameraXState.useGpuPreviewTap = call.arguments as? Boolean ?: false
+                        result.success(null)
+                    }
+                    "setMaxRecordingFileBytes" -> {
+                        maxRecordingFileBytes = (call.arguments as? Number)?.toLong()
                         result.success(null)
                     }
                     else -> result.notImplemented()
